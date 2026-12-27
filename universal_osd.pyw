@@ -3,6 +3,7 @@ import ctypes
 from ctypes import wintypes
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,8 +55,8 @@ TEXTS = {
         "preset_day": "☀ День",
         "preset_night": "🌙 Ночь",
         "preset_work": "💼 Работа",
-        "no_kmm": "Встроенный движок КММ не найден",
-        "no_mon": "DDC/CI монитор не найден",
+        "no_kmm": "Движок КММ не найден",
+        "no_mon": "Монитор не ответил",
         "hint_hk": "Ctrl+Alt+1..3 — входы",
     },
     "en": {
@@ -75,39 +76,48 @@ TEXTS = {
         "preset_day": "☀ Day",
         "preset_night": "🌙 Night",
         "preset_work": "💼 Work",
-        "no_kmm": "Embedded KMM engine missing",
-        "no_mon": "No DDC/CI display found",
+        "no_kmm": "KMM engine missing",
+        "no_mon": "Display not responding",
         "hint_hk": "Ctrl+Alt+1..3 — inputs",
     },
 }
 
 
 # ==========================================
-# 1. УНИВЕРСАЛЬНЫЙ DDC/CI ДРАЙВЕР (ЧЕРЕЗ КММ)
+# 1. НАДЁЖНЫЙ DDC/CI ДРАЙВЕР НА БАЗЕ КММ
 # ==========================================
 
 class UniversalDDC:
     def __init__(self):
-        self.kmm_path = self._find_kmm()
+        self.app_dir = os.path.join(os.environ.get("APPDATA", tempfile.gettempdir()), "UniversalOSD")
+        os.makedirs(self.app_dir, exist_ok=True)
+        self.kmm_path = self._prepare_kmm()
         self.monitors = []
         self.current_idx = 0
         self.lock = threading.Lock()
         if self.kmm_path:
             self.scan_monitors()
 
-    def _find_kmm(self):
-        base_dirs = []
-        if getattr(sys, "_MEIPASS", None):
-            base_dirs.append(sys._MEIPASS)
-        if getattr(sys, "frozen", False):
-            base_dirs.append(os.path.dirname(sys.executable))
-        base_dirs.append(os.path.dirname(os.path.abspath(__file__)))
-        base_dirs.append(os.getcwd())
+    def _prepare_kmm(self):
+        target_exe = os.path.join(self.app_dir, "ControlMyMonitor.exe")
+        if os.path.isfile(target_exe) and os.path.getsize(target_exe) > 10000:
+            return target_exe
 
-        for d in base_dirs:
-            candidate = os.path.join(d, "ControlMyMonitor.exe")
-            if os.path.isfile(candidate):
-                return candidate
+        sources = []
+        if getattr(sys, "_MEIPASS", None):
+            sources.append(os.path.join(sys._MEIPASS, "ControlMyMonitor.exe"))
+        if getattr(sys, "frozen", False):
+            sources.append(os.path.join(os.path.dirname(sys.executable), "ControlMyMonitor.exe"))
+        sources.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ControlMyMonitor.exe"))
+        sources.append(os.path.join(os.getcwd(), "ControlMyMonitor.exe"))
+
+        for src in sources:
+            if os.path.isfile(src):
+                try:
+                    shutil.copy2(src, target_exe)
+                    return target_exe
+                except Exception:
+                    return src
         return None
 
     def _run_hidden(self, args):
@@ -131,7 +141,6 @@ class UniversalDDC:
     def _read_file_text(self, path):
         if not os.path.isfile(path):
             return ""
-        # NirSoft может сохранять в UTF-16 LE, UTF-8-SIG или CP1251
         for enc in ("utf-16", "utf-8-sig", "cp1251", "latin-1"):
             try:
                 with open(path, "r", encoding=enc) as f:
@@ -140,117 +149,95 @@ class UniversalDDC:
                 continue
         return ""
 
+    def _normalize_input_code(self, code):
+        # Приводим Samsung VESA-коды 17/18 к реальным рабочим 5/6
+        if code == 17:
+            return 5
+        if code == 18:
+            return 6
+        return code
+
     def _parse_vcp_csv(self, text):
         vcp_map = {}
         possible_inputs = []
         if not text.strip():
             return vcp_map, possible_inputs
 
-        reader = csv.reader(text.splitlines())
-        for row in reader:
+        for row in csv.reader(text.splitlines()):
             if len(row) >= 4:
                 code = row[0].strip().upper()
                 val_str = row[3].strip()
                 if val_str.isdigit():
-                    vcp_map[code] = int(val_str)
+                    val = int(val_str)
+                    if code == "60":
+                        val = self._normalize_input_code(val)
+                    vcp_map[code] = val
                 if code == "60" and len(row) >= 6:
                     raw_poss = row[5].replace(";", ",").split(",")
                     for item in raw_poss:
                         item = item.strip()
                         if item.isdigit():
-                            possible_inputs.append(int(item))
+                            possible_inputs.append(self._normalize_input_code(int(item)))
         return vcp_map, possible_inputs
 
-    def scan_monitors(self):
-        self.monitors.clear()
-        tmp_mon = os.path.join(tempfile.gettempdir(), "uosd_monitors.csv")
-        tmp_vcp = os.path.join(tempfile.gettempdir(), "uosd_vcp.csv")
-
-        # 1. Получаем штатный список всех мониторов через /smonitors
-        candidate_targets = []
-        if os.path.exists(tmp_mon):
+    def _probe_target(self, target_id, label):
+        tmp_vcp = os.path.join(self.app_dir, "probe_vcp.csv")
+        if os.path.exists(tmp_vcp):
             try:
-                os.remove(tmp_mon)
+                os.remove(tmp_vcp)
             except OSError:
                 pass
 
-        self._run_hidden(["/smonitors", tmp_mon])
-        mon_text = self._read_file_text(tmp_mon)
-        if mon_text.strip():
-            for row in csv.reader(mon_text.splitlines()):
-                if not row:
+        self._run_hidden(["/scomma", tmp_vcp, target_id])
+        vcp_text = self._read_file_text(tmp_vcp)
+        vcp_map, poss_inputs = self._parse_vcp_csv(vcp_text)
+
+        if os.path.exists(tmp_vcp):
+            try:
+                os.remove(tmp_vcp)
+            except OSError:
+                pass
+
+        if len(vcp_map) >= 2:
+            if not poss_inputs and "60" in vcp_map:
+                poss_inputs = [vcp_map["60"]]
+            clean_inputs = []
+            for x in poss_inputs:
+                if x not in clean_inputs:
+                    clean_inputs.append(x)
+
+            # Сортируем входы в логичном порядке: DP1 (15), DP2 (16), USB-C (27), HDMI 1 (5), HDMI 2 (6)
+            order_weight = {15: 1, 16: 2, 27: 3, 5: 4, 6: 5, 7: 6}
+            clean_inputs.sort(key=lambda c: order_weight.get(c, 50 + c))
+
+            return {
+                "id": target_id,
+                "name": label,
+                "vcp": vcp_map,
+                "inputs": clean_inputs if clean_inputs else [15, 5, 6],
+            }
+        return None
+
+    def scan_monitors(self):
+        self.monitors.clear()
+
+        primary_mon = self._probe_target("Primary", "Primary Display")
+        if primary_mon:
+            self.monitors.append(primary_mon)
+
+        for i in range(1, 13):
+            dev = rf"\\.\DISPLAY{i}\Monitor0"
+            mon = self._probe_target(dev, f"Display {i}")
+            if mon:
+                if primary_mon and (
+                    mon["vcp"].get("10") == primary_mon["vcp"].get("10")
+                    and mon["vcp"].get("12") == primary_mon["vcp"].get("12")
+                    and mon["vcp"].get("60") == primary_mon["vcp"].get("60")
+                ):
                     continue
-                # Ищем в строке путь вида \\.\DISPLAY...\Monitor...
-                dev_id = None
-                friendly = ""
-                for cell in row:
-                    c = cell.strip()
-                    if c.startswith(r"\\.\DISPLAY"):
-                        dev_id = c
-                    elif c and not c.isdigit() and len(c) > 2:
-                        friendly = c
-                if dev_id:
-                    candidate_targets.append((dev_id, friendly or dev_id))
+                self.monitors.append(mon)
 
-        # Запасной перебор, если /smonitors не вернул пути
-        if not candidate_targets:
-            candidate_targets.append(("Primary", "Primary Monitor"))
-            for i in range(1, 9):
-                for m in range(0, 2):
-                    dev = rf"\\.\DISPLAY{i}\Monitor{m}"
-                    candidate_targets.append((dev, f"Display {i}"))
-
-        # 2. Опрашиваем каждый найденный монитор через /scomma
-        seen_ids = set()
-        for dev_id, friendly in candidate_targets:
-            if dev_id in seen_ids:
-                continue
-            seen_ids.add(dev_id)
-
-            if os.path.exists(tmp_vcp):
-                try:
-                    os.remove(tmp_vcp)
-                except OSError:
-                    pass
-
-            self._run_hidden(["/scomma", tmp_vcp, dev_id])
-            vcp_text = self._read_file_text(tmp_vcp)
-            vcp_map, poss_inputs = self._parse_vcp_csv(vcp_text)
-
-            # Оставляем только те мониторы, которые реально отдали VCP-таблицу
-            if len(vcp_map) >= 2:
-                if not poss_inputs and "60" in vcp_map:
-                    poss_inputs = [vcp_map["60"]]
-                clean_inputs = []
-                for x in poss_inputs:
-                    if x not in clean_inputs:
-                        clean_inputs.append(x)
-
-                # Укорачиваем слишком длинное имя драйвера для шапки
-                short_name = friendly
-                for tag in ("C32JG5", "Samsung", "LG", "ASUS", "Dell", "MSI", "BenQ", "Acer", "AOC", "Gigabyte"):
-                    if tag.lower() in friendly.lower():
-                        idx_pos = friendly.lower().find(tag.lower())
-                        short_name = friendly[idx_pos:idx_pos + 22].strip()
-                        break
-
-                self.monitors.append({
-                    "id": dev_id,
-                    "name": short_name[:24],
-                    "vcp": vcp_map,
-                    "inputs": clean_inputs,
-                })
-
-        for p in (tmp_mon, tmp_vcp):
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-
-        if self.monitors:
-            # Выбираем последний (обычно это внешний DDC/CI монитор)
-            self.current_idx = len(self.monitors) - 1
+        self.current_idx = 0
 
     @property
     def active_monitor(self):
@@ -268,9 +255,10 @@ class UniversalDDC:
         mon = self.active_monitor
         if not self.kmm_path or not mon:
             return False
+        val = int(value)
         with self.lock:
-            mon["vcp"][code_hex.upper()] = int(value)
-            return self._run_hidden(["/SetValue", mon["id"], str(code_hex), str(int(value))])
+            mon["vcp"][code_hex.upper()] = val
+            return self._run_hidden(["/SetValue", mon["id"], str(code_hex), str(val)])
 
 
 # ==========================================
@@ -358,13 +346,12 @@ class ModernSlider(tk.Canvas):
 
 class UniversalOSDApp:
     def __init__(self):
-        self.config_path = self._get_config_path()
+        self.ddc = UniversalDDC()
+        self.config_path = os.path.join(self.ddc.app_dir, "config.json")
         self.cfg = self._load_config()
         self.lang = self.cfg.get("lang", "ru")
         self.theme_name = self.cfg.get("theme", "Neutral")
         self.accent = ACCENT_THEMES.get(self.theme_name, "#4DA3FF")
-
-        self.ddc = UniversalDDC()
 
         self.root = tk.Tk()
         self.root.title("Universal Display OSD")
@@ -389,10 +376,6 @@ class UniversalOSDApp:
 
         self.root.bind("<Escape>", lambda e: self.root.iconify())
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-
-    def _get_config_path(self):
-        base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
-        return os.path.join(base, "universal_osd_config.json")
 
     def _load_config(self):
         if os.path.isfile(self.config_path):
@@ -438,18 +421,19 @@ class UniversalOSDApp:
 
         mon = self.ddc.active_monitor
         title_text = mon["name"] if mon else "UNIVERSAL OSD"
-        if len(self.ddc.monitors) > 1:
-            title_text += " ⇄"
 
-        title_lbl = tk.Label(
-            header, text=title_text, bg="#151821", fg="#F8FAFC",
-            font=("Segoe UI Bold", 10), cursor="hand2" if len(self.ddc.monitors) > 1 else "arrow"
-        )
-        title_lbl.pack(side="left", padx=10)
+        title_lbl = tk.Label(header, text=title_text, bg="#151821", fg="#F8FAFC", font=("Segoe UI Bold", 10))
+        title_lbl.pack(side="left", padx=(10, 4))
         title_lbl.bind("<Button-1>", self._start_drag)
         title_lbl.bind("<B1-Motion>", self._do_drag)
+
         if len(self.ddc.monitors) > 1:
-            title_lbl.bind("<Double-Button-1>", lambda e: self._switch_monitor())
+            sw_btn = tk.Label(
+                header, text=f"⇄ {self.ddc.current_idx + 1}/{len(self.ddc.monitors)}",
+                bg="#1E2330", fg=self.accent, font=("Segoe UI Bold", 8), cursor="hand2", padx=6, pady=2
+            )
+            sw_btn.pack(side="left", padx=4, pady=10)
+            sw_btn.bind("<Button-1>", lambda e: self._switch_monitor())
 
         close_btn = tk.Label(header, text="✕", bg="#151821", fg="#8B95A5", font=("Segoe UI", 10), cursor="hand2", width=3)
         close_btn.pack(side="right", fill="y")
@@ -512,7 +496,7 @@ class UniversalOSDApp:
     def _populate_active_monitor(self):
         mon = self.ddc.active_monitor
         vcp = mon["vcp"] if mon else {}
-        inputs = mon["inputs"] if (mon and mon["inputs"]) else [15, 6, 5]
+        inputs = mon["inputs"] if (mon and mon["inputs"]) else [15, 5, 6]
         cur_inp = vcp.get("60", inputs[0] if inputs else 15)
 
         p_src = self.pages["source"]
