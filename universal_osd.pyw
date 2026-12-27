@@ -29,6 +29,31 @@ STANDARD_INPUT_NAMES = {
     27: "USB-C / Thunderbolt",
 }
 
+# Стандартные имена для VCP 14 (Color Preset) и VCP DC (Display Application)
+COLOR_PRESET_NAMES = {
+    1: "sRGB",
+    2: "Native",
+    4: "4000K",
+    5: "5000K (Warm)",
+    6: "6500K (Normal)",
+    7: "7500K",
+    8: "8200K (Cool)",
+    9: "9300K",
+    10: "10000K",
+    11: "User 1",
+    12: "User 2",
+}
+
+DISPLAY_MODE_NAMES = {
+    0: "Standard",
+    1: "Productivity",
+    2: "Movie / Cinema",
+    3: "Game Mode",
+    4: "Photo",
+    5: "Text / Eye Saver",
+    6: "Dynamic",
+}
+
 ACCENT_THEMES = {
     "Neutral": "#4DA3FF",
     "Graphite": "#E2E8F0",
@@ -43,7 +68,10 @@ TEXTS = {
         "tab_picture": "Экран",
         "tab_color": "Цвет RGB",
         "sec_inputs": "ИСТОЧНИКИ СИГНАЛА",
+        "sec_power": "ПИТАНИЕ ДИСПЛЕЯ (VCP D6)",
+        "sec_hw_modes": "РЕЖИМЫ МАТРИЦЫ (VCP DC)",
         "sec_presets": "БЫСТРЫЕ ПРОФИЛИ",
+        "sec_color_temp": "ЦВЕТОВАЯ ТЕМПЕРАТУРА (VCP 14)",
         "active": "АКТИВЕН",
         "brightness": "Яркость",
         "contrast": "Контрастность",
@@ -55,6 +83,8 @@ TEXTS = {
         "preset_day": "☀ День",
         "preset_night": "🌙 Ночь",
         "preset_work": "💼 Работа",
+        "pwr_sleep": "💤 Спящий режим",
+        "pwr_off": "⏻ Выключить экран",
         "no_kmm": "Движок КММ не найден",
         "no_mon": "Монитор не ответил",
         "hint_hk": "Ctrl+Alt+1..3 — входы",
@@ -64,7 +94,10 @@ TEXTS = {
         "tab_picture": "Display",
         "tab_color": "RGB Color",
         "sec_inputs": "INPUT SOURCES",
+        "sec_power": "DISPLAY POWER (VCP D6)",
+        "sec_hw_modes": "HARDWARE MODES (VCP DC)",
         "sec_presets": "QUICK PROFILES",
+        "sec_color_temp": "COLOR TEMPERATURE (VCP 14)",
         "active": "ACTIVE",
         "brightness": "Brightness",
         "contrast": "Contrast",
@@ -76,6 +109,8 @@ TEXTS = {
         "preset_day": "☀ Day",
         "preset_night": "🌙 Night",
         "preset_work": "💼 Work",
+        "pwr_sleep": "💤 Sleep Mode",
+        "pwr_off": "⏻ Power Off",
         "no_kmm": "KMM engine missing",
         "no_mon": "Display not responding",
         "hint_hk": "Ctrl+Alt+1..3 — inputs",
@@ -150,18 +185,29 @@ class UniversalDDC:
         return ""
 
     def _normalize_input_code(self, code):
-        # Приводим Samsung VESA-коды 17/18 к реальным рабочим 5/6
         if code == 17:
             return 5
         if code == 18:
             return 6
         return code
 
+    def _parse_possible_list(self, raw_str, normalize_input=False):
+        items = []
+        for token in raw_str.replace(";", ",").split(","):
+            token = token.strip()
+            if token.isdigit():
+                val = int(token)
+                if normalize_input:
+                    val = self._normalize_input_code(val)
+                if val not in items:
+                    items.append(val)
+        return items
+
     def _parse_vcp_csv(self, text):
         vcp_map = {}
-        possible_inputs = []
+        possible_map = {}
         if not text.strip():
-            return vcp_map, possible_inputs
+            return vcp_map, possible_map
 
         for row in csv.reader(text.splitlines()):
             if len(row) >= 4:
@@ -172,13 +218,11 @@ class UniversalDDC:
                     if code == "60":
                         val = self._normalize_input_code(val)
                     vcp_map[code] = val
-                if code == "60" and len(row) >= 6:
-                    raw_poss = row[5].replace(";", ",").split(",")
-                    for item in raw_poss:
-                        item = item.strip()
-                        if item.isdigit():
-                            possible_inputs.append(self._normalize_input_code(int(item)))
-        return vcp_map, possible_inputs
+                if len(row) >= 6 and row[5].strip():
+                    poss = self._parse_possible_list(row[5], normalize_input=(code == "60"))
+                    if poss:
+                        possible_map[code] = poss
+        return vcp_map, possible_map
 
     def _probe_target(self, target_id, label):
         tmp_vcp = os.path.join(self.app_dir, "probe_vcp.csv")
@@ -190,7 +234,7 @@ class UniversalDDC:
 
         self._run_hidden(["/scomma", tmp_vcp, target_id])
         vcp_text = self._read_file_text(tmp_vcp)
-        vcp_map, poss_inputs = self._parse_vcp_csv(vcp_text)
+        vcp_map, possible_map = self._parse_vcp_csv(vcp_text)
 
         if os.path.exists(tmp_vcp):
             try:
@@ -199,14 +243,10 @@ class UniversalDDC:
                 pass
 
         if len(vcp_map) >= 2:
-            if not poss_inputs and "60" in vcp_map:
-                poss_inputs = [vcp_map["60"]]
-            clean_inputs = []
-            for x in poss_inputs:
-                if x not in clean_inputs:
-                    clean_inputs.append(x)
+            clean_inputs = possible_map.get("60", [])
+            if not clean_inputs and "60" in vcp_map:
+                clean_inputs = [vcp_map["60"]]
 
-            # Сортируем входы в логичном порядке: DP1 (15), DP2 (16), USB-C (27), HDMI 1 (5), HDMI 2 (6)
             order_weight = {15: 1, 16: 2, 27: 3, 5: 4, 6: 5, 7: 6}
             clean_inputs.sort(key=lambda c: order_weight.get(c, 50 + c))
 
@@ -214,6 +254,7 @@ class UniversalDDC:
                 "id": target_id,
                 "name": label,
                 "vcp": vcp_map,
+                "possible": possible_map,
                 "inputs": clean_inputs if clean_inputs else [15, 5, 6],
             }
         return None
@@ -360,14 +401,16 @@ class UniversalOSDApp:
         self.root.attributes("-alpha", 0.96)
         self.root.configure(bg="#111318")
 
-        self.width = 360
-        self.height = 430
+        self.width = 370
+        self.height = 485
         self._position_bottom_right()
 
         self._drag_x = 0
         self._drag_y = 0
         self.active_tab = "source"
         self.source_cards = {}
+        self.mode_buttons = {}
+        self.ctemp_buttons = {}
         self.sliders = {}
 
         self._build_ui()
@@ -496,28 +539,30 @@ class UniversalOSDApp:
     def _populate_active_monitor(self):
         mon = self.ddc.active_monitor
         vcp = mon["vcp"] if mon else {}
+        possible = mon["possible"] if mon else {}
         inputs = mon["inputs"] if (mon and mon["inputs"]) else [15, 5, 6]
         cur_inp = vcp.get("60", inputs[0] if inputs else 15)
 
+        # --- ВКЛАДКА 1: ВХОДЫ И ПИТАНИЕ (D6) ---
         p_src = self.pages["source"]
         for w in p_src.winfo_children():
             w.destroy()
         self.source_cards.clear()
 
         tk.Label(p_src, text=self.t("sec_inputs"), bg="#171B24", fg="#64748B", font=("Segoe UI Bold", 8)).pack(
-            anchor="w", padx=14, pady=(12, 8)
+            anchor="w", padx=14, pady=(12, 6)
         )
 
         for code in inputs:
             port_name = STANDARD_INPUT_NAMES.get(code, f"Input #{code}")
             card = tk.Frame(p_src, bg="#1E2330", highlightbackground="#2A3142", highlightthickness=1, cursor="hand2")
-            card.pack(fill="x", padx=14, pady=5)
+            card.pack(fill="x", padx=14, pady=4)
 
             ind = tk.Frame(card, bg="#2A3142", width=4)
             ind.pack(side="left", fill="y")
 
             inner = tk.Frame(card, bg="#1E2330")
-            inner.pack(side="left", fill="both", expand=True, padx=12, pady=10)
+            inner.pack(side="left", fill="both", expand=True, padx=12, pady=9)
 
             lbl_name = tk.Label(inner, text=port_name, bg="#1E2330", fg="#F8FAFC", font=("Segoe UI Bold", 10))
             lbl_name.pack(anchor="w")
@@ -531,13 +576,42 @@ class UniversalOSDApp:
 
         self._highlight_input(cur_inp)
 
+        # Управление питанием монитора (VCP D6), если поддерживается
+        if "D6" in vcp:
+            tk.Label(p_src, text=self.t("sec_power"), bg="#171B24", fg="#64748B", font=("Segoe UI Bold", 8)).pack(
+                anchor="w", padx=14, pady=(12, 6)
+            )
+            pwr_row = tk.Frame(p_src, bg="#171B24")
+            pwr_row.pack(fill="x", padx=14)
+
+            pwr_modes = possible.get("D6", [1, 4, 5])
+            if 4 in pwr_modes:
+                btn_sleep = tk.Label(
+                    pwr_row, text=self.t("pwr_sleep"), bg="#1E2330", fg="#E2E8F0",
+                    font=("Segoe UI Semibold", 9), pady=7, cursor="hand2",
+                    highlightbackground="#2A3142", highlightthickness=1
+                )
+                btn_sleep.pack(side="left", fill="x", expand=True, padx=(0, 4))
+                btn_sleep.bind("<Button-1>", lambda e: self.set_power_mode(4))
+
+            if 5 in pwr_modes:
+                btn_off = tk.Label(
+                    pwr_row, text=self.t("pwr_off"), bg="#2A1920", fg="#FCA5A5",
+                    font=("Segoe UI Semibold", 9), pady=7, cursor="hand2",
+                    highlightbackground="#5C232E", highlightthickness=1
+                )
+                btn_off.pack(side="left", fill="x", expand=True, padx=(4, 0))
+                btn_off.bind("<Button-1>", lambda e: self.set_power_mode(5))
+
+        # --- ВКЛАДКА 2: ЭКРАН + ЗАВОДСКИЕ РЕЖИМЫ (DC) ---
         p_pic = self.pages["picture"]
         for w in p_pic.winfo_children():
             w.destroy()
         self.sliders.clear()
+        self.mode_buttons.clear()
 
         box = tk.Frame(p_pic, bg="#171B24")
-        box.pack(fill="x", padx=14, pady=(12, 4))
+        box.pack(fill="x", padx=14, pady=(10, 2))
 
         pic_specs = [
             ("brightness", "10", self.t("brightness"), 70),
@@ -549,11 +623,12 @@ class UniversalOSDApp:
             if not vcp or code in vcp:
                 val = vcp.get(code, default_v)
                 s = ModernSlider(box, title, code, self.ddc, accent=self.accent, initial=val)
-                s.pack(fill="x", pady=3)
+                s.pack(fill="x", pady=2)
                 self.sliders[key] = s
 
+        # Быстрые программные профили
         tk.Label(p_pic, text=self.t("sec_presets"), bg="#171B24", fg="#64748B", font=("Segoe UI Bold", 8)).pack(
-            anchor="w", padx=14, pady=(10, 6)
+            anchor="w", padx=14, pady=(8, 4)
         )
         prow = tk.Frame(p_pic, bg="#171B24")
         prow.pack(fill="x", padx=14)
@@ -567,18 +642,70 @@ class UniversalOSDApp:
             btn.pack(side="left", fill="x", expand=True, padx=3)
             btn.bind("<Button-1>", lambda e, b=br, c=ct: self.apply_preset(b, c))
 
+        # Заводские режимы матрицы (VCP DC — Display Application)
+        dc_modes = possible.get("DC", [])
+        if "DC" in vcp and dc_modes:
+            tk.Label(p_pic, text=self.t("sec_hw_modes"), bg="#171B24", fg="#64748B", font=("Segoe UI Bold", 8)).pack(
+                anchor="w", padx=14, pady=(10, 4)
+            )
+            dc_row = tk.Frame(p_pic, bg="#171B24")
+            dc_row.pack(fill="x", padx=14)
+
+            cur_dc = vcp.get("DC")
+            for m_val in dc_modes[:4]:
+                m_title = DISPLAY_MODE_NAMES.get(m_val, f"Mode {m_val}")
+                is_cur = (m_val == cur_dc)
+                mbtn = tk.Label(
+                    dc_row, text=m_title,
+                    bg="#222938" if is_cur else "#1E2330",
+                    fg=self.accent if is_cur else "#CBD5E1",
+                    font=("Segoe UI Semibold", 8), pady=6, cursor="hand2",
+                    highlightbackground=self.accent if is_cur else "#2A3142",
+                    highlightthickness=1
+                )
+                mbtn.pack(side="left", fill="x", expand=True, padx=2)
+                mbtn.bind("<Button-1>", lambda e, v=m_val: self.select_hw_mode(v))
+                self.mode_buttons[m_val] = mbtn
+
+        # --- ВКЛАДКА 3: RGB + ЦВЕТОВАЯ ТЕМПЕРАТУРА (14) ---
         p_col = self.pages["color"]
         for w in p_col.winfo_children():
             w.destroy()
+        self.ctemp_buttons.clear()
 
         cbox = tk.Frame(p_col, bg="#171B24")
-        cbox.pack(fill="x", padx=14, pady=(14, 4))
+        cbox.pack(fill="x", padx=14, pady=(12, 4))
 
         for key, code, title in [("red", "16", self.t("red")), ("green", "18", self.t("green")), ("blue", "1A", self.t("blue"))]:
             val = vcp.get(code, 50)
             s = ModernSlider(cbox, title, code, self.ddc, accent=self.accent, initial=val)
-            s.pack(fill="x", pady=5)
+            s.pack(fill="x", pady=4)
             self.sliders[key] = s
+
+        # Цветовые профили (VCP 14 — Select Color Preset)
+        c14_modes = possible.get("14", [])
+        if "14" in vcp and c14_modes:
+            tk.Label(p_col, text=self.t("sec_color_temp"), bg="#171B24", fg="#64748B", font=("Segoe UI Bold", 8)).pack(
+                anchor="w", padx=14, pady=(10, 4)
+            )
+            c14_row = tk.Frame(p_col, bg="#171B24")
+            c14_row.pack(fill="x", padx=14)
+
+            cur_14 = vcp.get("14")
+            for c_val in c14_modes[:4]:
+                c_title = COLOR_PRESET_NAMES.get(c_val, f"Preset {c_val}")
+                is_cur = (c_val == cur_14)
+                cbtn = tk.Label(
+                    c14_row, text=c_title,
+                    bg="#222938" if is_cur else "#1E2330",
+                    fg=self.accent if is_cur else "#CBD5E1",
+                    font=("Segoe UI Semibold", 8), pady=6, cursor="hand2",
+                    highlightbackground=self.accent if is_cur else "#2A3142",
+                    highlightthickness=1
+                )
+                cbtn.pack(side="left", fill="x", expand=True, padx=2)
+                cbtn.bind("<Button-1>", lambda e, v=c_val: self.select_color_temp(v))
+                self.ctemp_buttons[c_val] = cbtn
 
     def switch_tab(self, key):
         self.active_tab = key
@@ -611,6 +738,29 @@ class UniversalOSDApp:
     def select_input(self, code):
         self._highlight_input(code)
         threading.Thread(target=self.ddc.set_vcp, args=("60", code), daemon=True).start()
+
+    def set_power_mode(self, mode_val):
+        threading.Thread(target=self.ddc.set_vcp, args=("D6", mode_val), daemon=True).start()
+
+    def select_hw_mode(self, mode_val):
+        for val, btn in self.mode_buttons.items():
+            is_cur = (val == mode_val)
+            btn.config(
+                bg="#222938" if is_cur else "#1E2330",
+                fg=self.accent if is_cur else "#CBD5E1",
+                highlightbackground=self.accent if is_cur else "#2A3142",
+            )
+        threading.Thread(target=self.ddc.set_vcp, args=("DC", mode_val), daemon=True).start()
+
+    def select_color_temp(self, c_val):
+        for val, btn in self.ctemp_buttons.items():
+            is_cur = (val == c_val)
+            btn.config(
+                bg="#222938" if is_cur else "#1E2330",
+                fg=self.accent if is_cur else "#CBD5E1",
+                highlightbackground=self.accent if is_cur else "#2A3142",
+            )
+        threading.Thread(target=self.ddc.set_vcp, args=("14", c_val), daemon=True).start()
 
     def apply_preset(self, br, ct):
         if "brightness" in self.sliders:
