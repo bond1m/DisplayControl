@@ -12,7 +12,6 @@ import tkinter as tk
 
 user32 = ctypes.windll.user32
 
-# Стандартные коды входов по спецификации VESA MCCS + Samsung/LG
 STANDARD_INPUT_NAMES = {
     1: "VGA 1",
     2: "VGA 2",
@@ -30,11 +29,11 @@ STANDARD_INPUT_NAMES = {
 }
 
 ACCENT_THEMES = {
-    "Neutral": "#4DA3FF",   # Чистый универсальный синий
-    "Graphite": "#E2E8F0",  # Строгий монохром
-    "Crimson": "#FF4D6D",   # Игровой красный (LG / MSI / ROG)
-    "Emerald": "#10B981",   # Изумрудный
-    "Amber": "#F59E0B",     # Тёплый янтарный
+    "Neutral": "#4DA3FF",
+    "Graphite": "#E2E8F0",
+    "Crimson": "#FF4D6D",
+    "Emerald": "#10B981",
+    "Amber": "#F59E0B",
 }
 
 TEXTS = {
@@ -56,8 +55,8 @@ TEXTS = {
         "preset_night": "🌙 Ночь",
         "preset_work": "💼 Работа",
         "no_kmm": "Встроенный движок КММ не найден",
-        "no_mon": "Внешний DDC/CI монитор не обнаружен",
-        "hint_hk": "Ctrl+Alt+1..3 — быстрое переключение",
+        "no_mon": "DDC/CI монитор не найден",
+        "hint_hk": "Ctrl+Alt+1..3 — входы",
     },
     "en": {
         "tab_source": "Inputs",
@@ -77,8 +76,8 @@ TEXTS = {
         "preset_night": "🌙 Night",
         "preset_work": "💼 Work",
         "no_kmm": "Embedded KMM engine missing",
-        "no_mon": "No external DDC/CI display found",
-        "hint_hk": "Ctrl+Alt+1..3 — quick input switch",
+        "no_mon": "No DDC/CI display found",
+        "hint_hk": "Ctrl+Alt+1..3 — inputs",
     },
 }
 
@@ -90,7 +89,7 @@ TEXTS = {
 class UniversalDDC:
     def __init__(self):
         self.kmm_path = self._find_kmm()
-        self.monitors = []  # список словарей: {id, name, vcp, inputs}
+        self.monitors = []
         self.current_idx = 0
         self.lock = threading.Lock()
         if self.kmm_path:
@@ -122,82 +121,135 @@ class UniversalDDC:
                 [self.kmm_path] + args,
                 startupinfo=si,
                 creationflags=subprocess.CREATE_NO_WINDOW,
-                timeout=3,
+                timeout=4,
                 check=False,
             )
             return True
         except Exception:
             return False
 
-    def _parse_csv(self, path):
-        vcp_map = {}
-        possible_inputs = []
-        if not os.path.isfile(path) or os.path.getsize(path) < 10:
-            return vcp_map, possible_inputs
-
-        for enc in ("utf-8-sig", "cp1251", "latin-1"):
+    def _read_file_text(self, path):
+        if not os.path.isfile(path):
+            return ""
+        # NirSoft может сохранять в UTF-16 LE, UTF-8-SIG или CP1251
+        for enc in ("utf-16", "utf-8-sig", "cp1251", "latin-1"):
             try:
-                with open(path, "r", encoding=enc, errors="ignore") as f:
-                    reader = csv.reader(f)
-                    for row in reader:
-                        if len(row) >= 4:
-                            code = row[0].strip().upper()
-                            val_str = row[3].strip()
-                            if val_str.isdigit():
-                                vcp_map[code] = int(val_str)
-                            # Парсим доступные значения входов из 6-й колонки (Possible Values)
-                            if code == "60" and len(row) >= 6:
-                                raw_poss = row[5].replace(";", ",").split(",")
-                                for item in raw_poss:
-                                    item = item.strip()
-                                    if item.isdigit():
-                                        possible_inputs.append(int(item))
-                break
+                with open(path, "r", encoding=enc) as f:
+                    return f.read()
             except Exception:
                 continue
+        return ""
+
+    def _parse_vcp_csv(self, text):
+        vcp_map = {}
+        possible_inputs = []
+        if not text.strip():
+            return vcp_map, possible_inputs
+
+        reader = csv.reader(text.splitlines())
+        for row in reader:
+            if len(row) >= 4:
+                code = row[0].strip().upper()
+                val_str = row[3].strip()
+                if val_str.isdigit():
+                    vcp_map[code] = int(val_str)
+                if code == "60" and len(row) >= 6:
+                    raw_poss = row[5].replace(";", ",").split(",")
+                    for item in raw_poss:
+                        item = item.strip()
+                        if item.isdigit():
+                            possible_inputs.append(int(item))
         return vcp_map, possible_inputs
 
     def scan_monitors(self):
         self.monitors.clear()
-        tmp = os.path.join(tempfile.gettempdir(), "uosd_scan.csv")
+        tmp_mon = os.path.join(tempfile.gettempdir(), "uosd_monitors.csv")
+        tmp_vcp = os.path.join(tempfile.gettempdir(), "uosd_vcp.csv")
 
-        for idx in range(1, 11):
-            dev_id = rf"\\.\DISPLAY{idx}\Monitor0"
-            if os.path.exists(tmp):
+        # 1. Получаем штатный список всех мониторов через /smonitors
+        candidate_targets = []
+        if os.path.exists(tmp_mon):
+            try:
+                os.remove(tmp_mon)
+            except OSError:
+                pass
+
+        self._run_hidden(["/smonitors", tmp_mon])
+        mon_text = self._read_file_text(tmp_mon)
+        if mon_text.strip():
+            for row in csv.reader(mon_text.splitlines()):
+                if not row:
+                    continue
+                # Ищем в строке путь вида \\.\DISPLAY...\Monitor...
+                dev_id = None
+                friendly = ""
+                for cell in row:
+                    c = cell.strip()
+                    if c.startswith(r"\\.\DISPLAY"):
+                        dev_id = c
+                    elif c and not c.isdigit() and len(c) > 2:
+                        friendly = c
+                if dev_id:
+                    candidate_targets.append((dev_id, friendly or dev_id))
+
+        # Запасной перебор, если /smonitors не вернул пути
+        if not candidate_targets:
+            candidate_targets.append(("Primary", "Primary Monitor"))
+            for i in range(1, 9):
+                for m in range(0, 2):
+                    dev = rf"\\.\DISPLAY{i}\Monitor{m}"
+                    candidate_targets.append((dev, f"Display {i}"))
+
+        # 2. Опрашиваем каждый найденный монитор через /scomma
+        seen_ids = set()
+        for dev_id, friendly in candidate_targets:
+            if dev_id in seen_ids:
+                continue
+            seen_ids.add(dev_id)
+
+            if os.path.exists(tmp_vcp):
                 try:
-                    os.remove(tmp)
+                    os.remove(tmp_vcp)
                 except OSError:
                     pass
-            self._run_hidden(["/scomma", tmp, dev_id])
-            vcp_map, poss_inputs = self._parse_csv(tmp)
 
-            # Отбираем только реальные DDC/CI мониторы (у которых есть яркость или выбор входа)
-            if "10" in vcp_map or "60" in vcp_map:
+            self._run_hidden(["/scomma", tmp_vcp, dev_id])
+            vcp_text = self._read_file_text(tmp_vcp)
+            vcp_map, poss_inputs = self._parse_vcp_csv(vcp_text)
+
+            # Оставляем только те мониторы, которые реально отдали VCP-таблицу
+            if len(vcp_map) >= 2:
                 if not poss_inputs and "60" in vcp_map:
                     poss_inputs = [vcp_map["60"]]
-                # Убираем дубликаты с сохранением порядка
-                seen = set()
                 clean_inputs = []
                 for x in poss_inputs:
-                    if x not in seen:
-                        seen.add(x)
+                    if x not in clean_inputs:
                         clean_inputs.append(x)
+
+                # Укорачиваем слишком длинное имя драйвера для шапки
+                short_name = friendly
+                for tag in ("C32JG5", "Samsung", "LG", "ASUS", "Dell", "MSI", "BenQ", "Acer", "AOC", "Gigabyte"):
+                    if tag.lower() in friendly.lower():
+                        idx_pos = friendly.lower().find(tag.lower())
+                        short_name = friendly[idx_pos:idx_pos + 22].strip()
+                        break
 
                 self.monitors.append({
                     "id": dev_id,
-                    "name": f"Display {idx} (DDC/CI)",
+                    "name": short_name[:24],
                     "vcp": vcp_map,
                     "inputs": clean_inputs,
                 })
 
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        for p in (tmp_mon, tmp_vcp):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
-        # Если найдено несколько экранов, ставим активным последний (внешний монитор)
         if self.monitors:
+            # Выбираем последний (обычно это внешний DDC/CI монитор)
             self.current_idx = len(self.monitors) - 1
 
     @property
@@ -205,6 +257,12 @@ class UniversalDDC:
         if not self.monitors:
             return None
         return self.monitors[self.current_idx]
+
+    def cycle_monitor(self):
+        if len(self.monitors) > 1:
+            self.current_idx = (self.current_idx + 1) % len(self.monitors)
+            return True
+        return False
 
     def set_vcp(self, code_hex, value):
         mon = self.active_monitor
@@ -235,10 +293,6 @@ class ModernSlider(tk.Canvas):
         self.bind("<B1-Motion>", self._on_mouse)
         self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<MouseWheel>", self._on_wheel)
-
-    def set_accent(self, color):
-        self.accent = color
-        self._draw()
 
     def set_value_ui(self, val):
         self.value = min(max(int(val), 0), self.max_val)
@@ -347,7 +401,7 @@ class UniversalOSDApp:
                     return json.load(f)
             except Exception:
                 pass
-        return {"lang": "ru", "theme": "Neutral", "custom_labels": {}}
+        return {"lang": "ru", "theme": "Neutral"}
 
     def _save_config(self):
         try:
@@ -373,7 +427,6 @@ class UniversalOSDApp:
         outer = tk.Frame(self.root, bg="#111318", highlightbackground="#282E3D", highlightthickness=1)
         outer.pack(fill="both", expand=True)
 
-        # --- Шапка ---
         header = tk.Frame(outer, bg="#151821", height=44)
         header.pack(fill="x")
         header.pack_propagate(False)
@@ -385,24 +438,29 @@ class UniversalOSDApp:
 
         mon = self.ddc.active_monitor
         title_text = mon["name"] if mon else "UNIVERSAL OSD"
-        title_lbl = tk.Label(header, text=title_text, bg="#151821", fg="#F8FAFC", font=("Segoe UI Bold", 10))
+        if len(self.ddc.monitors) > 1:
+            title_text += " ⇄"
+
+        title_lbl = tk.Label(
+            header, text=title_text, bg="#151821", fg="#F8FAFC",
+            font=("Segoe UI Bold", 10), cursor="hand2" if len(self.ddc.monitors) > 1 else "arrow"
+        )
         title_lbl.pack(side="left", padx=10)
         title_lbl.bind("<Button-1>", self._start_drag)
         title_lbl.bind("<B1-Motion>", self._do_drag)
+        if len(self.ddc.monitors) > 1:
+            title_lbl.bind("<Double-Button-1>", lambda e: self._switch_monitor())
 
-        # Кнопка закрытия
         close_btn = tk.Label(header, text="✕", bg="#151821", fg="#8B95A5", font=("Segoe UI", 10), cursor="hand2", width=3)
         close_btn.pack(side="right", fill="y")
         close_btn.bind("<Button-1>", lambda e: self.on_close())
         close_btn.bind("<Enter>", lambda e: close_btn.config(fg="#FFFFFF", bg="#C62828"))
         close_btn.bind("<Leave>", lambda e: close_btn.config(fg="#8B95A5", bg="#151821"))
 
-        # Кнопка сворачивания
         min_btn = tk.Label(header, text="—", bg="#151821", fg="#8B95A5", font=("Segoe UI", 10), cursor="hand2", width=3)
         min_btn.pack(side="right", fill="y")
         min_btn.bind("<Button-1>", lambda e: self.root.iconify())
 
-        # Переключатель языка (RU/EN)
         lang_btn = tk.Label(
             header, text=self.lang.upper(), bg="#1E2330", fg="#CBD5E1",
             font=("Segoe UI Bold", 8), cursor="hand2", padx=6, pady=2
@@ -410,12 +468,10 @@ class UniversalOSDApp:
         lang_btn.pack(side="right", padx=4, pady=10)
         lang_btn.bind("<Button-1>", lambda e: self._toggle_lang())
 
-        # Переключатель акцентного цвета (кружок)
         theme_btn = tk.Label(header, text="●", bg="#151821", fg=self.accent, font=("Segoe UI", 12), cursor="hand2", padx=4)
         theme_btn.pack(side="right")
         theme_btn.bind("<Button-1>", lambda e: self._cycle_theme())
 
-        # --- Вкладки ---
         tabs_frame = tk.Frame(outer, bg="#111318", height=36)
         tabs_frame.pack(fill="x", padx=14, pady=(10, 6))
 
@@ -429,7 +485,6 @@ class UniversalOSDApp:
             btn.bind("<Button-1>", lambda e, k=key: self.switch_tab(k))
             self.tab_buttons[key] = btn
 
-        # --- Основная область ---
         self.content = tk.Frame(outer, bg="#171B24", highlightbackground="#232836", highlightthickness=1)
         self.content.pack(fill="both", expand=True, padx=14, pady=(4, 8))
 
@@ -439,7 +494,6 @@ class UniversalOSDApp:
             "color": tk.Frame(self.content, bg="#171B24"),
         }
 
-        # --- Подвал ---
         footer = tk.Frame(outer, bg="#111318", height=26)
         footer.pack(fill="x", padx=14, pady=(0, 8))
 
@@ -458,10 +512,9 @@ class UniversalOSDApp:
     def _populate_active_monitor(self):
         mon = self.ddc.active_monitor
         vcp = mon["vcp"] if mon else {}
-        inputs = mon["inputs"] if mon else [15, 6, 5]
+        inputs = mon["inputs"] if (mon and mon["inputs"]) else [15, 6, 5]
         cur_inp = vcp.get("60", inputs[0] if inputs else 15)
 
-        # 1. Страница входов (динамическая под любой монитор)
         p_src = self.pages["source"]
         for w in p_src.winfo_children():
             w.destroy()
@@ -494,7 +547,6 @@ class UniversalOSDApp:
 
         self._highlight_input(cur_inp)
 
-        # 2. Страница экрана (только поддерживаемые ползунки)
         p_pic = self.pages["picture"]
         for w in p_pic.winfo_children():
             w.destroy()
@@ -531,7 +583,6 @@ class UniversalOSDApp:
             btn.pack(side="left", fill="x", expand=True, padx=3)
             btn.bind("<Button-1>", lambda e, b=br, c=ct: self.apply_preset(b, c))
 
-        # 3. Страница RGB
         p_col = self.pages["color"]
         for w in p_col.winfo_children():
             w.destroy()
@@ -586,6 +637,11 @@ class UniversalOSDApp:
             self.ddc.set_vcp("10", br)
             self.ddc.set_vcp("12", ct)
         threading.Thread(target=worker, daemon=True).start()
+
+    def _switch_monitor(self):
+        if self.ddc.cycle_monitor():
+            self._build_ui()
+            self._populate_active_monitor()
 
     def _toggle_lang(self):
         self.lang = "en" if self.lang == "ru" else "ru"
